@@ -1,6 +1,6 @@
 # monitor-environment
 
-Stack completo de observabilidad y monitoreo desplegado con Docker Compose. Recopila métricas del sistema, logs, estadísticas de contenedores y health checks de endpoints, con dashboards y alertas.
+Stack base de observabilidad desplegado con Docker Compose: Prometheus, Loki, Promtail y Grafana, con Alertmanager y exporters incluidos en el compose. Recopila métricas internas del stack y logs del host; los dashboards y las alertas quedan pendientes de configurar.
 
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/bi0punk/monitor-environment/actions/workflows/ci.yml/badge.svg)](https://github.com/bi0punk/monitor-environment/actions/workflows/ci.yml)
@@ -20,40 +20,45 @@ Stack completo de observabilidad y monitoreo desplegado con Docker Compose. Reco
 
 ## Características
 
-- Métricas de host con Node Exporter y cAdvisor.
-- Dashboards auto-aprovisionados en Grafana.
-- Agregación de logs con Loki + Promtail.
-- Alertas configurables con Alertmanager.
-- Health checks de endpoints con Blackbox Exporter.
-- Stack completamente orquestado con Docker Compose.
+- Prometheus con scrape de sus propias métricas y de Loki y Promtail (métricas internas del stack).
+- Agregación de logs con Loki + Promtail (lee `/var/log/*log` del host).
+- Grafana con datasources de Prometheus y Loki autoaprovisionados; **no** incluye dashboards JSON.
+- Alertmanager incluido en el compose, pero sin reglas de alerta ni rutas de notificación activas.
+- Node Exporter, cAdvisor y Blackbox Exporter están definidos en el compose pero **no** están conectados a Prometheus todavía.
+- Health checks de los contenedores Prometheus, Grafana, Loki y Alertmanager.
+- Stack orquestado con Docker Compose.
 
 ## Arquitectura
 
 ```mermaid
 flowchart TD
-    NODE[Node Exporter<br/>:9100 - métricas del host] -->|scrape| PROM[Prometheus<br/>:9091 host / :9090 cont]
-    CAD[cAdvisor<br/>:8080 - métricas de contenedores] -->|scrape| PROM
-    BLACK[Blackbox Exporter<br/>:9115 - health checks] -->|scrape| PROM
-    LOGS[/var/log] -->|push| PROMTAIL[Promtail<br/>:9080]
-    PROMTAIL -->|logs| LOKI[Loki<br/>:3100]
-    PROM -->|alertas| ALERT[Alertmanager<br/>:9093]
+    LOGS[/var/log] -->|lee| PROMTAIL[Promtail<br/>:9080]
+    PROMTAIL -->|push logs| LOKI[Loki<br/>:3100]
+    PROM[Prometheus<br/>:9091 host / :9090 cont] -->|scrape| PROM
+    PROM -->|scrape| LOKI
+    PROM -->|scrape| PROMTAIL
     PROM -->|datasource| GRAF[Grafana<br/>:3000]
     LOKI -->|datasource| GRAF
-    ALERT -->|receiver null/email| OUT[notificaciones]
+    NODE[Node Exporter<br/>:9100] -.->|sin scrape| PROM
+    CAD[cAdvisor<br/>:8080] -.->|sin scrape| PROM
+    BLACK[Blackbox Exporter<br/>:9115] -.->|sin scrape| PROM
+    ALERT[Alertmanager<br/>:9093] -.->|sin reglas ni rutas| PROM
 ```
+
+Prometheus solo consulta los tres targets definidos en `prometheus/prometheus.yml`. Los exporters y Alertmanager arrancan, pero no reciben tráfico de Prometheus.
 
 ## Stack
 
 | Servicio | Puerto (host) | Descripción |
 |----------|---------------|-------------|
-| Prometheus | 9091 | Métricas (contenedor: 9090) |
-| Grafana | 3000 | Dashboards |
-| Loki | 3100 | Logs |
-| Promtail | — | Log shipping |
-| Alertmanager | 9093 | Alertas |
-| cAdvisor | 8080 | Métricas de contenedores |
-| Node Exporter | 9100 | Métricas del host |
-| Blackbox Exporter | 9115 | Health checks |
+| Prometheus | 9091 | Scrapea `prometheus`, `loki` y `promtail` (contenedor: 9090) |
+| Grafana | 3000 | Datasources aprovisionados; sin dashboards incluidos |
+| Loki | 3100 | Almacenamiento/consulta de logs |
+| Promtail | — | Envía `/var/log` a Loki |
+| Alertmanager | 9093 | Incluido, sin reglas de alerta ni notificaciones activas |
+| cAdvisor | 8080 | Incluido, no scrapeado por Prometheus |
+| Node Exporter | 9100 | Incluido, no scrapeado por Prometheus |
+| Blackbox Exporter | 9115 | Incluido, sin módulos ni scrape configurados |
 
 ## Estructura del repositorio
 
@@ -85,16 +90,18 @@ Requisitos: Docker Engine 24+ y Docker Compose v2.
 ```bash
 git clone https://github.com/bi0punk/monitor-environment.git
 cd monitor-environment
-bash init.sh
+cp .env.example .env
+# Editar .env y definir una GF_ADMIN_PASSWORD segura
+bash init.sh   # opcional: regenera las configuraciones por defecto
 ```
 
 ## Uso
 
 ```bash
-# Inicializar archivos de configuración por defecto
+# (Opcional) Regenerar archivos de configuración por defecto
 bash init.sh
 
-# Iniciar toda la pila
+# Iniciar toda la pila (requiere .env con GF_ADMIN_PASSWORD)
 docker compose up -d
 
 # Ver logs
@@ -104,7 +111,7 @@ docker compose logs -f
 docker compose down
 ```
 
-Acceder a Grafana en `http://localhost:3000` con el password definido en `GF_ADMIN_PASSWORD` (ver Configuración), con dashboards y datasources pre-configurados.
+Acceder a Grafana en `http://localhost:3000` con el password definido en `GF_ADMIN_PASSWORD` (ver Configuración). Los datasources Prometheus y Loki ya están configurados, pero no hay dashboards preinstalados: usa **Explore** o importa/crea los tuyos. Prometheus está en `http://localhost:9091`.
 
 ## Configuración
 
@@ -114,12 +121,12 @@ Variables de entorno (ver `.env.example`):
 |----------------------|---------------------|--------------------------------|
 | `GF_ADMIN_PASSWORD`  | (obligatoria)       | Password admin de Grafana (`:?` exige que esté definida) |
 
-El script `init.sh` genera los archivos de configuración por defecto: `prometheus.yml`, `grafana/provisioning/*`, `loki-config.yaml`, `promtail-config.yaml` y `alertmanager.yml`.
+El script `init.sh` regenera los archivos de configuración por defecto: `prometheus.yml`, `grafana/provisioning/*`, `loki-config.yaml`, `promtail-config.yaml` y `alertmanager.yml`. Sobrescribe cambios manuales en esos archivos.
 
 ## Tests / CI
 
 ```bash
-docker compose config  # validar sintaxis de compose
+GF_ADMIN_PASSWORD=test docker compose config -q  # validar sintaxis de compose
 pip install pytest ruff && pytest -q  # tests unitarios
 ```
 
@@ -130,6 +137,8 @@ CI — GitHub Actions (`.github/workflows/ci.yml`) sobre Python 3.11 con `uv`, e
 
 ## Roadmap
 
+- [ ] Conectar Node Exporter, cAdvisor y Blackbox Exporter a Prometheus.
+- [ ] Reglas de alerta en Prometheus y rutas reales en Alertmanager.
 - [ ] Auto-descubrimiento de servicios via Docker labels.
 - [ ] Alertas por Slack/Email pre-configuradas.
 - [ ] Exportación de dashboards como JSON.
